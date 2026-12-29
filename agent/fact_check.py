@@ -298,6 +298,55 @@ def _aux_text(messages: list[dict], *, max_tokens: int, timeout: float) -> str:
         return ""
 
 
+class CheckInterrupted(Exception):
+    """The person sent something new while the check ran: drop it at once."""
+
+
+# How often an in-flight auxiliary call is checked against the turn's
+# interrupt flag. A new message from the person lands within this time.
+_INTERRUPT_POLL_SECONDS = 0.2
+
+
+def interruptible(
+    aux: Callable[..., str],
+    is_interrupted: Callable[[], bool],
+    *,
+    poll: float = _INTERRUPT_POLL_SECONDS,
+) -> Callable[..., str]:
+    """Wrap an auxiliary call so it returns the moment the turn is interrupted.
+
+    The check runs after the answer is already on screen, so a message the
+    person sends meanwhile is the first priority: it interrupts the turn, and
+    the turn must end now, not after the current research call (up to a
+    minute on a slow model) returns. The call runs on a worker thread while
+    this thread watches the interrupt flag; on an interrupt
+    :class:`CheckInterrupted` is raised here and the worker's late result is
+    dropped. ``is_interrupted`` is read on the calling thread, where the
+    agent's per-thread interrupt bit lives.
+    """
+
+    def call(messages: list[dict], **kwargs: Any) -> str:
+        box: dict[str, Any] = {}
+
+        def worker() -> None:
+            try:
+                box["text"] = aux(messages, **kwargs)
+            except BaseException as exc:  # noqa: BLE001 — re-raised on the caller's thread
+                box["error"] = exc
+
+        thread = threading.Thread(target=worker, daemon=True, name="robo-fact-check-aux")
+        thread.start()
+        while thread.is_alive():
+            thread.join(poll)
+            if thread.is_alive() and is_interrupted():
+                raise CheckInterrupted()
+        if "error" in box:
+            raise box["error"]
+        return str(box.get("text") or "")
+
+    return call
+
+
 _FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 
 
@@ -372,6 +421,8 @@ def extract_claims(
             max_tokens=600,
             timeout=_AUX_CALL_TIMEOUT,
         )
+    except CheckInterrupted:
+        raise
     except Exception as exc:
         logger.debug("fact check: claim extraction failed (%s)", exc)
         return []
@@ -550,11 +601,14 @@ def research_claims(
     dispatch: Callable[[str, dict, Optional[str]], str] = _dispatch,
     deadline: Optional[float] = None,
     is_interrupted: Callable[[], bool] = lambda: False,
+    progress: Optional[Callable[[str], None]] = None,
 ) -> FactCheckResult:
     """Drive the auxiliary model through the research tools until it reports
     verdicts, a budget runs out, or the turn is interrupted.
 
     Every statement without a verdict when the loop ends is ``unverified``.
+    ``progress`` (optional) gets one short line per research step — what is
+    being read or searched right now — for surfaces with a live status line.
     """
     result = FactCheckResult(claims=list(claims))
     if not claims:
@@ -597,6 +651,8 @@ def research_claims(
             break
         try:
             raw = aux(convo, max_tokens=900, timeout=min(_AUX_CALL_TIMEOUT, max(5.0, deadline - time.monotonic())))
+        except CheckInterrupted:
+            raise
         except Exception as exc:
             logger.debug("fact check: research call failed (%s)", exc)
             break
@@ -620,6 +676,11 @@ def research_claims(
             convo.append({"role": "user", "content": f"<result>Unknown or malformed action: {action or '(none)'}. Use one of the listed tools or finish with \"done\".</result>"})
             continue
         result.steps += 1
+        if progress is not None:
+            try:
+                progress(progress_line(result.steps, settings.max_steps, action, args))
+            except Exception:
+                logger.debug("fact check: progress callback failed", exc_info=True)
         output = dispatch(action, args, task_id)
         if action in ("web_search", "web_extract"):
             for url in re.findall(r"https?://[^\s\"'<>)\]]+", output):
@@ -820,6 +881,46 @@ def build_keep_note(result: FactCheckResult) -> str:
     return "\n".join(lines)
 
 
+_PROGRESS_TARGET_CHARS = 60
+
+
+def progress_line(step: int, max_steps: int, action: str, args: dict) -> str:
+    """What the research is doing right now, in the person's terms.
+
+    Shown in the status bar and activity feed of surfaces with a live status
+    line (TUI) while the check runs, so the time between the streamed answer
+    and its delivery is never silent.
+    """
+    args = args if isinstance(args, dict) else {}
+    if action == "web_search":
+        what = f"searching the web for \"{_short(str(args.get('query') or ''), _PROGRESS_TARGET_CHARS)}\""
+    elif action == "web_extract":
+        urls = args.get("urls")
+        if isinstance(urls, str):
+            urls = [urls]
+        urls = [str(u) for u in (urls or []) if str(u).strip()]
+        what = f"reading {_short_tail(urls[0] if urls else '', _PROGRESS_TARGET_CHARS)}"
+        if len(urls) > 1:
+            what += f" (+{len(urls) - 1} more)"
+    elif action == "search_files":
+        what = f"searching files for \"{_short(str(args.get('pattern') or ''), _PROGRESS_TARGET_CHARS)}\""
+    elif action == "read_file":
+        what = f"reading {_short_tail(str(args.get('path') or ''), _PROGRESS_TARGET_CHARS)}"
+    else:
+        what = _short(str(action or "checking"), _PROGRESS_TARGET_CHARS)
+    return f"🔎 Checking the answer ({step}/{max_steps}): {what}"
+
+
+def _short_tail(text: str, limit: int) -> str:
+    """Like ``_short`` but keeps the END — the file name of a long path, the
+    page of a long URL."""
+    text = " ".join((text or "").split())
+    return text if len(text) <= limit else "…" + text[-(limit - 1):].lstrip()
+
+
+CHECK_STARTING_LINE = "🔎 Checking the answer for statements to verify…"
+
+
 def status_line(result: FactCheckResult) -> str:
     """One line for the status channel once the research is done."""
     checked = len(result.claims)
@@ -876,10 +977,26 @@ def run_fact_check(agent: Any, final_response: str, messages: list) -> Optional[
         logger.debug("fact check skipped: no research tools available")
         return None
     emit = getattr(agent, "_emit_status", None)
+    progress = _progress_channel(agent)
+    # The verdict, for the TUI's receipt under the reply ("checked 3
+    # statements against 2 sources: confirmed"): the same line the CLI prints
+    # through ``emit``, on a kind of its own so the TUI can tell it from the
+    # per-step progress.
+    report_result = _progress_channel(agent, kind="fact_check_result")
     deadline = time.monotonic() + settings.timeout_seconds
     request_text = _last_request_text(messages)
+    # The first thing the person sees after the answer streams is this line,
+    # not a silent spinner while the statements are being picked out.
+    if progress is not None:
+        progress(CHECK_STARTING_LINE)
+    # Every model call below gives way the moment the person sends something
+    # new: their message is the first priority, not this check.
+    aux = interruptible(_aux_text, is_interrupted)
     try:
-        claims = extract_claims(request_text, final_response, settings)
+        claims = extract_claims(request_text, final_response, settings, aux=aux)
+    except CheckInterrupted:
+        logger.debug("fact check dropped: the person sent something new")
+        return None
     except Exception:
         logger.debug("fact check: extraction raised", exc_info=True)
         return None
@@ -903,15 +1020,39 @@ def run_fact_check(agent: Any, final_response: str, messages: list) -> Optional[
             tools=tools,
             cwd=cwd,
             task_id=getattr(agent, "_current_task_id", None),
+            aux=aux,
             deadline=deadline,
             is_interrupted=is_interrupted,
+            progress=progress,
         )
+    except CheckInterrupted:
+        logger.debug("fact check dropped: the person sent something new")
+        return None
     except Exception:
         logger.debug("fact check: research raised", exc_info=True)
         return None
+    if is_interrupted():
+        logger.debug("fact check dropped: the person sent something new")
+        return None
     if callable(emit):
         emit(status_line(result))
+    if report_result is not None:
+        report_result(status_line(result))
     return result
+
+
+def _progress_channel(agent: Any, kind: str = "fact_check") -> Optional[Callable[[str], None]]:
+    """Per-step progress for surfaces with a live status line, else ``None``.
+
+    Goes through ``status_callback`` with its own kind (``fact_check``) so the
+    TUI can keep it in the status bar until the next step; the CLI's printed
+    lifecycle lines and the messaging gateways (which relay every status as a
+    chat message) only get the two summary lines they always had. See
+    ``agent/turn_phase.py``.
+    """
+    from agent.turn_phase import phase_channel
+
+    return phase_channel(agent, kind)
 
 
 def gate_decision(agent: Any, result: FactCheckResult) -> str:
