@@ -40,6 +40,27 @@ const NO_PROVIDER_RE = /\bNo (?:LLM|inference) provider configured\b/i
 
 const statusFromBusy = () => (getUiState().busy ? 'running…' : 'ready')
 
+// The status-bar verb for a turn phase reported by status.update (≤ 12
+// characters, see lib/toolPhrase.ts STATUS_VERB_MAX). Kinds without a verb
+// keep the ordinary "thinking…".
+const PHASE_VERBS: Record<string, string> = {
+  compacting: 'compacting',
+  compressing: 'compacting',
+  fact_check: 'checking',
+  fact_check_result: 'checking',
+  verify: 'verifying'
+}
+
+const phaseVerb = (kind: string) => PHASE_VERBS[kind] ?? ''
+
+// "🔎 Checked 3 statements against 2 sources: confirmed" → "checked 3
+// statements against 2 sources: confirmed", as a receipt fragment.
+export const checkSummaryNote = (text: string) => {
+  const plain = text.replace(/^[^\p{L}\p{N}]+/u, '').trim()
+
+  return plain ? plain[0]!.toLowerCase() + plain.slice(1) : ''
+}
+
 // The last gateway skin, kept so the theme can be re-derived when the OSC-11
 // background answer arrives after (or without) gateway.ready.
 let lastSkin: GatewaySkin | null = null
@@ -792,10 +813,23 @@ export function createGatewayEventHandler(ctx: GatewayEventHandlerContext): (ev:
           return
         }
 
-        appendMessage({ role: 'user', text })
+        const echoed: Msg = { role: 'user', text }
+        const midTurn = Boolean(ev.payload?.mid_turn && getUiState().busy)
+        const placedLive = midTurn && turnController.recordMidTurnUserMessage(echoed)
 
-        if (ev.payload?.mid_turn && getUiState().busy) {
-          trackMidTurnSend(text, midTurnStatusFromGateway(ev.payload.status))
+        if (!placedLive) {
+          appendMessage(echoed)
+        }
+
+        // Same rule as a local send (submissionCore): a bubble in the live
+        // block is the acknowledgement; the strip speaks only when the text
+        // went to settled history, or was parked instead of read now.
+        if (midTurn) {
+          const outcome = midTurnStatusFromGateway(ev.payload?.status)
+
+          if (!placedLive || outcome === 'queued' || outcome === 'steered') {
+            trackMidTurnSend(text, outcome)
+          }
         }
 
         return
@@ -837,12 +871,38 @@ export function createGatewayEventHandler(ctx: GatewayEventHandlerContext): (ev:
           return
         }
 
+        const tone = p.kind === 'error' ? 'error' : p.kind === 'warn' || p.kind === 'approval' ? 'warn' : 'info'
+
         if (turnController.lastStatusNote !== p.text) {
           turnController.lastStatusNote = p.text
-          turnController.pushActivity(
-            p.text,
-            p.kind === 'error' ? 'error' : p.kind === 'warn' || p.kind === 'approval' ? 'warn' : 'info'
-          )
+          turnController.pushActivity(p.text, tone)
+        }
+
+        // What the end-of-turn fact check found, for the receipt that closes
+        // the reply: it says why the turn ran on after the answer streamed.
+        if (p.kind === 'fact_check_result') {
+          turnController.checkSummary = checkSummaryNote(p.text)
+        }
+
+        // While the turn runs, the status bar shows only the busy verb, and
+        // the activity panel is hidden by default — so without this, the
+        // fact check, a verification pass, a memory save or a compaction
+        // after the answer streamed looked like a silent "thinking…" for
+        // minutes. Keep the latest report as the turn's phase: the live area
+        // shows it under the answer (or as the last row of the live list of
+        // steps) until the model moves on, and the status-bar verb follows.
+        if (getUiState().busy) {
+          turnController.setPhase(p.kind, p.text, tone, phaseVerb(p.kind))
+        }
+
+        // The end-of-turn fact check reports each research step through this
+        // kind. Keep the line in the status bar until the next one (or the
+        // turn ends): reverting to "running…" after four seconds left the
+        // whole check looking like a silent hang after the answer streamed.
+        if (p.kind === 'fact_check' || p.kind === 'fact_check_result') {
+          turnController.clearStatusTimer()
+
+          return
         }
 
         restoreStatusAfter(4000)
@@ -1278,13 +1338,21 @@ export function createGatewayEventHandler(ctx: GatewayEventHandlerContext): (ev:
         return
       case 'approval.request': {
         const description = String(ev.payload.description ?? 'dangerous command')
+        // Optional display-only context (tools/approval.py): what Robo said it
+        // was doing, what to look at first, and the reviewer's take. Strings
+        // only — an older gateway simply omits them.
+        const optionalText = (value: unknown) => (typeof value === 'string' && value.trim() ? value.trim() : undefined)
 
         patchOverlayState({
           approval: {
             allowPermanent: false,
+            check: optionalText(ev.payload.check),
             choices: ['once', 'session', 'deny'],
             command: String(ev.payload.command ?? ''),
             description,
+            intent: optionalText(ev.payload.intent),
+            kind: ev.payload.kind === 'correction' ? 'correction' : 'command',
+            review: optionalText(ev.payload.review),
             smartDenied: ev.payload.smart_denied === true
           }
         })
@@ -1504,7 +1572,7 @@ export function createGatewayEventHandler(ctx: GatewayEventHandlerContext): (ev:
       }
 
       case 'error':
-        turnController.recordError()
+        turnController.recordError().forEach(appendMessage)
         flashPet('failed')
 
         {

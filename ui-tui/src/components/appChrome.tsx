@@ -7,6 +7,7 @@ import { $delegationState } from '../app/delegationStore.js'
 import type { BatteryInfo, IndicatorStyle, Notice } from '../app/interfaces.js'
 import { $isStatusRuleOccluded } from '../app/overlayStore.js'
 import { useTurnSelector } from '../app/turnStore.js'
+import { $friendlyToolLabels } from '../app/uiStore.js'
 import { DEV_CREDITS_MODE } from '../config/env.js'
 import { FACES } from '../content/faces.js'
 import { VERBS } from '../content/verbs.js'
@@ -14,6 +15,7 @@ import { fmtDuration } from '../domain/messages.js'
 import { stickyPromptFromViewport } from '../domain/viewport.js'
 import { buildSubagentTree, treeTotals, widthByDepth } from '../lib/subagentTree.js'
 import { fmtK } from '../lib/text.js'
+import { liveActivityVerb, STATUS_VERB_MAX } from '../lib/toolPhrase.js'
 import { useScrollbarSnapshot, useViewportSnapshot } from '../lib/viewportStore.js'
 import type { Theme } from '../theme.js'
 import type { Msg, Usage } from '../types.js'
@@ -21,11 +23,51 @@ import type { Msg, Usage } from '../types.js'
 import { scrollbarColors } from './overlayPrimitives.js'
 
 const FACE_TICK_MS = 2500
+
+// Four dots that flip while Robo works: a 2×2 square of dots holds for
+// half a second, turns over on one diagonal — for one tick only the two
+// dots on the axis show — snaps back to a square, then turns over on the
+// other diagonal. It leads the face and the verb so the status rule shows
+// motion between the slow face changes — the face alone ticks every 2.5 s
+// and read as frozen. Braille cells (U+2800 block) are one column in every
+// monospace font, the same block the `unicode` indicator style uses.
+const DOTS_SQUARE = '⠛' // dots 1 2 4 5: the 2×2 square
+const DOTS_FLIP_A = '⠑' // dots 1 5: the ╲ diagonal
+const DOTS_FLIP_B = '⠊' // dots 2 4: the ╱ diagonal
+export const WORK_DOTS_TICK_MS = 125 // a flip shows for one tick
+const DOTS_HOLD = 4 // ticks the square holds between flips
+
+// The animation as steps: the glyph and how long it stays. The status rule
+// repaints only when the glyph changes — four repaints per 1.25 s cycle, not
+// ten — because in an Ink TUI every repaint is a whole frame, and on a slow
+// terminal those frames are what make typing feel late.
+export const WORK_DOTS_STEPS: ReadonlyArray<readonly [glyph: string, ms: number]> = [
+  [DOTS_SQUARE, DOTS_HOLD * WORK_DOTS_TICK_MS],
+  [DOTS_FLIP_A, WORK_DOTS_TICK_MS],
+  [DOTS_SQUARE, DOTS_HOLD * WORK_DOTS_TICK_MS],
+  [DOTS_FLIP_B, WORK_DOTS_TICK_MS]
+]
+export const WORK_DOTS_CYCLE_MS = WORK_DOTS_STEPS.reduce((sum, [, ms]) => sum + ms, 0)
+
+// The same animation tick by tick (one entry per WORK_DOTS_TICK_MS).
+export const WORK_DOTS_FRAMES = WORK_DOTS_STEPS.flatMap(([glyph, ms]) =>
+  Array<string>(Math.max(1, Math.round(ms / WORK_DOTS_TICK_MS))).fill(glyph)
+)
+
+export const workDotsFrame = (tick: number) => WORK_DOTS_FRAMES[tick % WORK_DOTS_FRAMES.length] ?? DOTS_SQUARE
+export const workDotsStep = (step: number) => WORK_DOTS_STEPS[step % WORK_DOTS_STEPS.length] ?? WORK_DOTS_STEPS[0]!
 const HEART_COLORS = ['#ff5fa2', '#ff4d6d']
 
 // Keep verb segment width stable so status-bar content to the right doesn't
-// jitter when the ticker rotates between short/long verbs.
-export const VERB_PAD_LEN = VERBS.reduce((max, v) => Math.max(max, v.length), 0) + 1 // + ellipsis
+// jitter when the verb changes between short/long words. Sized for the
+// decorative rotation AND the live activity verbs (lib/toolPhrase.ts), which
+// are capped at STATUS_VERB_MAX so they can never widen the slot.
+const LONGEST_VERB = Math.max(
+  VERBS.reduce((max, v) => Math.max(max, v.length), 0),
+  STATUS_VERB_MAX
+)
+
+export const VERB_PAD_LEN = LONGEST_VERB + 1 // + ellipsis
 export const padVerb = (verb: string) => `${verb}…`.padEnd(VERB_PAD_LEN, ' ')
 
 // Compact alternates for the `emoji` and `ascii` indicator styles.
@@ -39,32 +81,41 @@ const SPINNER_TICK_MS = 100
 
 interface IndicatorRender {
   frame: string
+  // How often the glyph timer fires. The styles that carry the dots run on
+  // the dots' own step timer instead (see FaceTicker) and report the cycle.
   intervalMs: number
   // When false, FaceTicker hides the rotating verb and just shows the
   // glyph + duration.  Lets `unicode` stay minimal while the other
   // styles keep the verb-rotation flavour users associate with the
   // running… status.
   showVerb: boolean
+  // The flipping dots lead the frame (kaomoji / emoji). The ascii and
+  // unicode styles are spinners already and keep their single glyph.
+  dots: boolean
 }
 
-const renderIndicator = (style: IndicatorStyle, tick: number): IndicatorRender => {
+// `tick` counts glyph-timer firings; `slowTick` counts FACE_TICK_MS beats
+// (the face and the decorative verb change together, as they always did).
+const renderIndicator = (style: IndicatorStyle, tick: number, slowTick = 0): IndicatorRender => {
   if (style === 'kaomoji') {
-    return { frame: FACES[tick % FACES.length] ?? '', intervalMs: FACE_TICK_MS, showVerb: true }
+    const face = FACES[slowTick % FACES.length] ?? ''
+
+    return { frame: face, intervalMs: WORK_DOTS_CYCLE_MS, showVerb: true, dots: true }
   }
 
   if (style === 'emoji') {
-    return {
-      frame: EMOJI_FRAMES[tick % EMOJI_FRAMES.length] ?? '◆ ',
-      intervalMs: SPINNER_TICK_MS * 6,
-      showVerb: true
-    }
+    // One emoji per half dots-cycle: the pace it had at 5 × 125 ms.
+    const frame = EMOJI_FRAMES[Math.floor(tick / 2) % EMOJI_FRAMES.length] ?? '◆ '
+
+    return { frame, intervalMs: WORK_DOTS_CYCLE_MS, showVerb: true, dots: true }
   }
 
   if (style === 'ascii') {
     return {
       frame: ASCII_FRAMES[tick % ASCII_FRAMES.length] ?? '|',
       intervalMs: SPINNER_TICK_MS,
-      showVerb: true
+      showVerb: true,
+      dots: false
     }
   }
 
@@ -75,7 +126,7 @@ const renderIndicator = (style: IndicatorStyle, tick: number): IndicatorRender =
   const spinner = unicodeSpinners.braille
   const frame = spinner.frames[tick % spinner.frames.length] ?? '⠋'
 
-  return { frame, intervalMs: Math.max(SPINNER_TICK_MS, spinner.interval), showVerb: false }
+  return { frame, intervalMs: Math.max(SPINNER_TICK_MS, spinner.interval), showVerb: false, dots: false }
 }
 
 // `FACES` / `EMOJI_FRAMES` are static, so measure their widest glyph once at
@@ -83,13 +134,17 @@ const renderIndicator = (style: IndicatorStyle, tick: number): IndicatorRender =
 const KAOMOJI_FRAME_WIDTH = FACES.reduce((max, f) => Math.max(max, stringWidth(f)), 1)
 const EMOJI_FRAME_WIDTH = EMOJI_FRAMES.reduce((max, f) => Math.max(max, stringWidth(f)), 1)
 
+// ` dots ` ahead of the face for the styles that carry them — spaced off
+// the rule's left border so the two accent glyphs never read as one.
+const WORK_DOTS_WIDTH = 3
+
 const indicatorFrameWidth = (style: IndicatorStyle): number => {
   if (style === 'kaomoji') {
-    return KAOMOJI_FRAME_WIDTH
+    return WORK_DOTS_WIDTH + KAOMOJI_FRAME_WIDTH
   }
 
   if (style === 'emoji') {
-    return EMOJI_FRAME_WIDTH
+    return WORK_DOTS_WIDTH + EMOJI_FRAME_WIDTH
   }
 
   // 'ascii' and 'unicode' are single-column glyphs.
@@ -119,17 +174,34 @@ export const busyIndicatorWidth = (style: IndicatorStyle, hasDuration: boolean):
   return indicatorFrameWidth(style) + verb + duration
 }
 
-function FaceTicker({ color, startedAt, style }: { color: string; startedAt?: null | number; style: IndicatorStyle }) {
+function FaceTicker({
+  color,
+  dotsColor,
+  startedAt,
+  style
+}: {
+  color: string
+  dotsColor: string
+  startedAt?: null | number
+  style: IndicatorStyle
+}) {
   const [tick, setTick] = useState(() => Math.floor(Math.random() * 1000))
-  const [verbTick, setVerbTick] = useState(() => Math.floor(Math.random() * VERBS.length))
+  const [slowTick, setSlowTick] = useState(() => Math.floor(Math.random() * VERBS.length))
   const [now, setNow] = useState(() => Date.now())
   const isOccluded = useStore($isStatusRuleOccluded)
+  // What Robo is doing right now — "running…", "reading…", "thinking…",
+  // "writing…" — instead of a decorative verb that has nothing to do with
+  // the step. Selected as one string so the ticker re-renders only when the
+  // verb itself changes, not on every tool or stream update. The decorative
+  // rotation stays available with display.friendly_tool_labels: false.
+  const friendly = useStore($friendlyToolLabels)
+  const liveVerb = useTurnSelector(state => (friendly ? liveActivityVerb(state) : ''))
 
   // Pre-compute cadence + verb-visibility for the active style so an
   // `/indicator` switch re-arms the interval (and skips the verb timer
   // for verb-less styles like `unicode`) without leaving the previous
   // timer dangling.
-  const { intervalMs, showVerb } = renderIndicator(style, 0)
+  const { dots: hasDots, intervalMs, showVerb } = renderIndicator(style, 0)
 
   useEffect(() => {
     // An overlay is painted OVER the status rule (the modal widget slot, or a
@@ -145,24 +217,53 @@ function FaceTicker({ color, startedAt, style }: { color: string; startedAt?: nu
 
     setNow(Date.now())
 
-    const glyph = setInterval(() => setTick(n => n + 1), intervalMs)
+    // The dots advance step by step, each step holding for its own time, so
+    // the timer fires only when the glyph is about to change. Spinner styles
+    // keep their fixed interval.
+    let glyphTimer: null | ReturnType<typeof setTimeout> = null
+    let glyphInterval: null | ReturnType<typeof setInterval> = null
+
+    if (hasDots) {
+      const arm = (step: number) => {
+        glyphTimer = setTimeout(() => {
+          setTick(n => n + 1)
+          arm(step + 1)
+        }, workDotsStep(step)[1])
+      }
+
+      arm(tick)
+    } else {
+      glyphInterval = setInterval(() => setTick(n => n + 1), intervalMs)
+    }
+
     const clock = setInterval(() => setNow(Date.now()), 1000)
-    // Verb timer is gated on `showVerb` — `unicode` style hides the verb
-    // entirely, so cycling `verbTick` would be an avoidable re-render.
-    const verb = showVerb ? setInterval(() => setVerbTick(n => n + 1), FACE_TICK_MS) : null
+    // The slow beat turns the face and the decorative verb. Gated on
+    // `showVerb` — `unicode` style hides both, so the beat would be an
+    // avoidable re-render.
+    const slow = showVerb ? setInterval(() => setSlowTick(n => n + 1), FACE_TICK_MS) : null
 
     return () => {
-      clearInterval(glyph)
+      if (glyphTimer !== null) {
+        clearTimeout(glyphTimer)
+      }
+
+      if (glyphInterval !== null) {
+        clearInterval(glyphInterval)
+      }
+
       clearInterval(clock)
 
-      if (verb !== null) {
-        clearInterval(verb)
+      if (slow !== null) {
+        clearInterval(slow)
       }
     }
-  }, [intervalMs, isOccluded, showVerb])
+    // `tick` seeds the step the chain starts from; re-arming on every tick
+    // would restart the chain it just advanced.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [hasDots, intervalMs, isOccluded, showVerb])
 
-  const { frame } = renderIndicator(style, tick)
-  const verb = VERBS[verbTick % VERBS.length] ?? ''
+  const { dots, frame } = renderIndicator(style, tick, slowTick)
+  const verb = liveVerb || (VERBS[slowTick % VERBS.length] ?? '')
   const verbSegment = showVerb ? ` ${padVerb(verb)}` : ''
   // Leading space keeps a gap between the frame and the duration when the
   // verb segment is hidden (e.g. `unicode` spinner style).  When the verb
@@ -172,6 +273,7 @@ function FaceTicker({ color, startedAt, style }: { color: string; startedAt?: nu
 
   return (
     <Text color={color}>
+      {dots ? <Text color={dotsColor}> {workDotsStep(tick)[0]} </Text> : null}
       {frame}
       {verbSegment}
       {durationSegment}
@@ -622,7 +724,7 @@ export function StatusRule({
       <Text color={t.color.accent}> │ {sessionCountText}</Text>
     </Box>
   ) : (
-    <Text color={t.color.muted}>  ·  {sessionCountText}</Text>
+    <Text color={t.color.muted}> · {sessionCountText}</Text>
   )
 
   return (
@@ -633,7 +735,9 @@ export function StatusRule({
             renders as a separate shrinkable box below so a long notice
             ellipsizes instead of crushing model │ ctx (R3-M7). */}
         <Box flexDirection="row" flexShrink={0}>
-          <Text bold color={t.color.accent}>{'▍'}</Text>
+          <Text bold color={t.color.accent}>
+            {'▍'}
+          </Text>
           {showBattery ? (
             <Text color={batteryColorVal}>
               {batteryText}
@@ -641,7 +745,12 @@ export function StatusRule({
             </Text>
           ) : null}
           {busy ? (
-            <FaceTicker color={statusColor} startedAt={turnStartedAt} style={indicatorStyle} />
+            <FaceTicker
+              color={statusColor}
+              dotsColor={t.color.accent}
+              startedAt={turnStartedAt}
+              style={indicatorStyle}
+            />
           ) : showNotice ? null : (
             <Text color={statusColor} wrap="truncate-end">
               {status}
