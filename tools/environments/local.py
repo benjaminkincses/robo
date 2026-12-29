@@ -1324,7 +1324,7 @@ def _make_run_env(env: dict) -> dict:
             continue
         else:
             passthrough = _is_passthrough(k)
-            if k in _build_provider_env_blocklist() and not passthrough:
+            if k.upper() in _provider_env_blocklist_upper() and not passthrough:
                 continue
             value = _resolve_passthrough_value(k, v) if passthrough else v
             if value is not None:
