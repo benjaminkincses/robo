@@ -253,6 +253,45 @@ class TestResearchClaims:
         assert fake.calls[0][0] == "read_file" and fake.calls[0][1] == {"path": "settings.py", "limit": 400}
         assert result.confirmed and result.sources == 1
 
+    def test_progress_reports_each_research_step_in_plain_words(self):
+        fake = _FakeTools([
+            {"action": "web_search", "query": "python 3.12 release date"},
+            {"action": "web_extract", "urls": ["https://www.python.org/downloads/release/python-3120/"]},
+            {"action": "done", "verdicts": [{"claim": 1, "verdict": "confirmed", "finding": "x", "source": "y"}]},
+        ])
+        seen: list[str] = []
+        research_claims([_claim()], "q", _settings(max_steps=6), tools=ALL_TOOLS,
+                        aux=fake.aux, dispatch=fake.dispatch, progress=seen.append)
+        assert seen == [
+            '🔎 Checking the answer (1/6): searching the web for "python 3.12 release date"',
+            "🔎 Checking the answer (2/6): reading https://www.python.org/downloads/release/python-3120/",
+        ]
+
+    def test_progress_failure_never_stops_the_research(self):
+        fake = _FakeTools([
+            {"action": "read_file", "path": "settings.py"},
+            {"action": "done", "verdicts": [{"claim": 1, "verdict": "confirmed", "finding": "PORT = 8080", "source": "settings.py"}]},
+        ])
+
+        def boom(_text):
+            raise RuntimeError("status channel down")
+
+        result = research_claims([_claim(text="settings.py sets PORT to 8080", check="code")], "q",
+                                 _settings(), tools=ALL_TOOLS, aux=fake.aux, dispatch=fake.dispatch, progress=boom)
+        assert result.steps == 1 and result.confirmed
+
+    def test_progress_line_wording(self):
+        assert fc.progress_line(3, 8, "search_files", {"pattern": "PORT ="}) == (
+            '🔎 Checking the answer (3/8): searching files for "PORT ="'
+        )
+        long_path = "/very/long/" + "sub/" * 30 + "settings.py"
+        tail = fc.progress_line(1, 8, "read_file", {"path": long_path})
+        assert "…" in tail and tail.endswith("settings.py")
+        assert fc.progress_line(2, 8, "web_extract", {"urls": ["https://a.example/x", "https://b.example/y"]}) == (
+            "🔎 Checking the answer (2/8): reading https://a.example/x (+1 more)"
+        )
+        assert fc.progress_line(1, 8, "mystery", "not a dict") == "🔎 Checking the answer (1/8): mystery"
+
     def test_web_tool_not_offered_when_unavailable(self):
         fake = _FakeTools([{"action": "web_search", "query": "x"}, {"action": "done", "verdicts": []}])
         result = research_claims([_claim()], "q", _settings(), tools={"read_file": object()},
@@ -725,3 +764,158 @@ def test_real_research_over_the_registry_keeps_and_footnotes_when_nobody_can_be_
     texts = [t for _k, t in statuses]
     assert any(t.startswith("🔎 Checking 1 statement in the answer") for t in texts)
     assert "🔎 Checked 1 statement against 1 source: 1 contradicted" in texts
+    # A surface with a live status line also sees the check start before the
+    # statements are picked out, and every research step as it runs — on its
+    # own kind, so the status bar can keep it until the next step.
+    progress = [t for k, t in statuses if k == "fact_check"]
+    assert progress[0] == fc.CHECK_STARTING_LINE
+    assert progress[1].startswith("🔎 Checking the answer (1/") and progress[1].endswith("settings.py")
+    # The two summary lines keep their lifecycle kind (printed CLI lines, chat
+    # platforms) and nothing else goes there.
+    assert [t for k, t in statuses if k == "lifecycle" and t.startswith("🔎")] == [
+        "🔎 Checking 1 statement in the answer against sources…",
+        "🔎 Checked 1 statement against 1 source: 1 contradicted",
+    ]
+    # The verdict also goes out on its own kind, for the receipt the TUI
+    # closes the reply with — once, after the research, never a progress line.
+    assert [t for k, t in statuses if k == "fact_check_result"] == [
+        "🔎 Checked 1 statement against 1 source: 1 contradicted",
+    ]
+
+
+class TestProgressChannel:
+    def test_none_without_a_status_callback(self):
+        assert fc._progress_channel(SimpleNamespace(status_callback=None)) is None
+
+    def test_none_on_messaging_surfaces(self):
+        agent = SimpleNamespace(status_callback=lambda k, t: None)
+        with patch("agent.judgment.on_messaging_surface", return_value=True):
+            assert fc._progress_channel(agent) is None
+
+    def test_routes_to_the_fact_check_kind_and_swallows_callback_errors(self):
+        seen = []
+
+        def callback(kind, text):
+            seen.append((kind, text))
+            raise RuntimeError("surface gone")
+
+        agent = SimpleNamespace(status_callback=callback)
+        with patch("agent.judgment.on_messaging_surface", return_value=False):
+            progress = fc._progress_channel(agent)
+        assert progress is not None
+        progress("🔎 step")  # must not raise
+        assert seen == [("fact_check", "🔎 step")]
+
+    def test_other_phases_share_the_channel_with_their_own_kind(self):
+        from agent.turn_phase import phase_channel, report_phase
+
+        seen = []
+        agent = SimpleNamespace(status_callback=lambda k, t: seen.append((k, t)))
+        with patch("agent.judgment.on_messaging_surface", return_value=False):
+            assert fc._progress_channel(agent, kind="fact_check_result") is not None
+            report_phase(agent, "verify", "🔍 Checking the work before finishing…")
+        assert seen == [("verify", "🔍 Checking the work before finishing…")]
+        # Messaging surfaces relay every status as a chat message: nothing
+        # goes there, and a silent agent is not an error.
+        with patch("agent.judgment.on_messaging_surface", return_value=True):
+            assert phase_channel(agent, "verify") is None
+            report_phase(agent, "verify", "🔍 Checking the work before finishing…")
+        report_phase(SimpleNamespace(), "verify", "🔍 …")
+        assert len(seen) == 1
+
+
+def test_verify_on_stop_reports_a_phase_to_live_surfaces(agent, monkeypatch):
+    """When the verification pass holds an answer back, a surface with a live
+    status line is told why the turn goes on — once, on its own kind — while
+    the CLI's printed lifecycle lines stay as quiet as before."""
+    monkeypatch.setenv("ROBO_VERIFY_ON_STOP", "1")
+    statuses = []
+    agent.status_callback = lambda kind, text: statuses.append((kind, text))
+    agent.interim_assistant_callback = lambda text, **kw: None
+    answers = iter([_response("Edited the file; done."), _response("Edited the file; tests pass.")])
+    nudges = iter(["Verify the edit before finishing.", None])
+
+    agent._interruptible_api_call = lambda _kwargs: next(answers)
+    with (
+        patch("agent.verification_stop.verify_on_stop_enabled", return_value=True),
+        patch("agent.verification_stop.build_verify_on_stop_nudge", side_effect=lambda **kw: next(nudges)),
+        patch("agent.fact_check.run_fact_check", return_value=None),
+        patch("agent.judgment.on_messaging_surface", return_value=False),
+        patch("robo_cli.plugins.has_hook", return_value=False),
+        patch("robo_cli.plugins.invoke_hook", return_value=[]),
+    ):
+        out = agent.run_conversation("fix the failing test")
+
+    assert out["final_response"] == "Edited the file; tests pass."
+    assert [t for k, t in statuses if k == "verify"] == ["🔍 Checking the work before finishing…"]
+    assert not [t for k, t in statuses if k == "lifecycle" and "Checking the work" in t]
+
+
+class TestANewMessageComesFirst:
+    """The check runs after the answer is on screen. A message the person
+    sends meanwhile interrupts the turn, and the check must give way at once —
+    not after the research call in flight (up to a minute) returns."""
+
+    def test_an_in_flight_call_is_abandoned_within_a_poll(self):
+        import threading
+        import time
+
+        release = threading.Event()
+        flag = {"interrupted": False}
+
+        def slow_aux(messages, **kw):
+            release.wait(5)
+            return '{"action": "done", "verdicts": []}'
+
+        call = fc.interruptible(slow_aux, lambda: flag["interrupted"], poll=0.05)
+        started = time.monotonic()
+        threading.Timer(0.1, lambda: flag.__setitem__("interrupted", True)).start()
+        with pytest.raises(fc.CheckInterrupted):
+            call([{"role": "user", "content": "x"}], max_tokens=10, timeout=5)
+        assert time.monotonic() - started < 1.0
+        release.set()
+
+    def test_an_uninterrupted_call_returns_its_text_and_errors_surface(self):
+        call = fc.interruptible(lambda m, **kw: "  text  ", lambda: False, poll=0.01)
+        assert call([], max_tokens=1, timeout=1) == "  text  "
+
+        def failing(m, **kw):
+            raise RuntimeError("provider down")
+
+        with pytest.raises(RuntimeError):
+            fc.interruptible(failing, lambda: False, poll=0.01)([], max_tokens=1, timeout=1)
+
+    def test_run_fact_check_drops_the_check_and_keeps_the_answer(self, monkeypatch):
+        import threading
+
+        answered = threading.Event()
+        calls = []
+        statuses = []
+
+        def slow_aux(task=None, *, messages, **kw):
+            calls.append(task)
+            answered.wait(3)
+            return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content='{"claims": []}'))])
+
+        agent = SimpleNamespace(
+            quiet_mode=False,
+            status_callback=lambda k, t: statuses.append((k, t)),
+            valid_tool_names=["read_file"],
+            platform="cli",
+            _emit_status=lambda text: statuses.append(("lifecycle", text)),
+        )
+        interrupted = {"now": False}
+        monkeypatch.setattr("tools.interrupt.is_interrupted", lambda: interrupted["now"])
+        threading.Timer(0.15, lambda: interrupted.__setitem__("now", True)).start()
+        with (
+            patch("agent.auxiliary_client.call_llm", side_effect=slow_aux),
+            patch("agent.judgment.on_messaging_surface", return_value=False),
+        ):
+            result = fc.run_fact_check(agent, "word " * 30, [{"role": "user", "content": "q"}])
+        answered.set()
+
+        # Nothing checked, nothing reported as a verdict: the answer is
+        # delivered as written and the turn ends now.
+        assert result is None
+        assert calls == ["fact_check"]
+        assert not [t for k, t in statuses if k == "fact_check_result"]

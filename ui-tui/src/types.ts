@@ -18,6 +18,19 @@ export interface ActivityItem {
   tone: 'error' | 'info' | 'warn'
 }
 
+// What the turn is doing when no tool is running and nothing is streaming:
+// the end-of-turn fact check, a verification pass, saving the exchange to
+// memory, a context compaction. Reported by the gateway's status.update
+// events and shown in the live area until the turn moves on.
+export interface TurnPhase {
+  kind: string
+  text: string
+  tone: ActivityItem['tone']
+  // The one-word form for the status bar ("checking", "saving"); empty keeps
+  // the ordinary verb.
+  verb: string
+}
+
 export type SubagentStatus = 'completed' | 'error' | 'failed' | 'interrupted' | 'queued' | 'running' | 'timeout'
 
 export interface SubagentProgress {
@@ -92,9 +105,17 @@ export interface DelegationStatus {
 export interface ApprovalReq {
   // Retained for wire compatibility. Robo's UI exposes session approval, not a persistent allowlist.
   allowPermanent?: boolean
+  /** One line to look at before allowing (derived from the detector category). */
+  check?: string
   choices?: string[]
   command: string
   description: string
+  /** The step line Robo wrote before this tool call — what it said it was doing. */
+  intent?: string
+  /** A fact-check correction uses the same prompt with its own words. */
+  kind?: 'command' | 'correction'
+  /** What Robo's reviewer concluded when it could not clear the command itself. */
+  review?: string
   smartDenied?: boolean
 }
 
@@ -119,6 +140,9 @@ export interface Msg {
   // user bubble, but part of the exchange it answers, not a prompt of its own.
   kind?: 'clarify' | 'diff' | 'event' | 'intro' | 'panel' | 'slash' | 'trail'
   panelData?: PanelData
+  // The line that closes a reply: how long the turn took, what Robo did,
+  // and when it finished ("7.6s · 1 search · 10:39 PM"; domain/receipt.ts).
+  receipt?: string
   role: Role
   text: string
   thinking?: string

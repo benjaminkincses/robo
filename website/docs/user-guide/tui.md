@@ -110,12 +110,13 @@ Every other slash command (including installed skills, quick commands, and perso
 
 ## The chat box
 
-The composer is a box on all four sides whose tag and colour say what it is doing: `◆ ROBO` for chat, `$ SHELL` when the line starts with `!`, `● REC` / `◉ STT` while the microphone captures and transcribes, `✎ EDIT` while you edit your last message. The top edge shows the keys that apply right now; the bottom edge shows the voice state. While a question or approval prompt owns the keyboard, the input row reads *waiting on the prompt above* instead of disappearing — answer it, or Esc to dismiss.
+The composer is a box on all four sides whose tag and colour say what it is doing: `$Robo` for chat (the same label that heads each of Robo's replies in the transcript, as a `$Robo ─────` row with the reply indented under it; with `display.user_name` set — `robo setup name` asks for it — your own messages are headed `$<name> ─────` the same way), `$ SHELL` when the line starts with `!`, `● REC` / `◉ STT` while the microphone captures and transcribes, `✎ EDIT` while you edit your last message. The top edge shows the keys that apply right now; the bottom edge shows the voice state. While a question or approval prompt owns the keyboard, the input row reads *waiting on the prompt above* instead of disappearing — answer it, or Esc to dismiss.
 
 **Changing your mind while Robo works.** You are never locked out while a turn runs:
 
-- **Type and send a new message** — Robo reads it at once and redirects the live turn, keeping in mind what it was already doing (`display.busy_input_mode: interrupt`, the default). `queue` parks the message for the next turn instead; `steer` hands it over only after the current step finishes, which for a long tool run or a slow reply feels like the message never arrived — the box's hint tells you which mode is on, `/busy status` shows it and `/busy interrupt` switches (persisted to `config.yaml`).
+- **Type and send a new message** — Robo reads it at once and redirects the live turn, keeping in mind what it was already doing (`display.busy_input_mode: interrupt`, the default). `queue` parks the message for the next turn instead; `steer` hands it over only after the current step finishes, which for a long tool run or a slow reply feels like the message never arrived — the box's hint tells you which mode is on, `/busy status` shows it and `/busy interrupt` switches (persisted to `config.yaml`). Your message appears at once at the bottom, right under what Robo has done and said so far (the text it was in the middle of writing stays above your message), and stays at that point in the conversation — what Robo does next appears below it. That is the whole acknowledgement: nothing else is shown when Robo reads it now. Only when the message was parked instead (*read after this step*, *queued for next turn*) does a one-line note under the transcript say so, and it goes away a few seconds later.
 - **`/edit`** — Robo stops, the exchange is backed out of history, and your last message comes back into the box under `✎ EDIT`. Change it and press Enter: Robo starts again from that point as if the first version had never been sent. Esc Esc keeps the text in ↑ history. With messages still queued, `/edit` refuses — they would be sent the moment Robo stops — so remove them first (↑ into the queue, Ctrl+X) or send them (Ctrl+K).
+- **Answering a question Robo asks** works the same way: your answer, with the question's line above it, stays in the conversation at the point Robo asked, under the work so far.
 - **Ctrl+C** — stop the turn and send nothing.
 - **Enter twice on an empty box** — stop the turn (the same as Ctrl+C, for when your hands are on Enter).
 
@@ -164,9 +165,38 @@ If you want the light theme permanently regardless of terminal:
 export ROBO_TUI_THEME=light
 ```
 
+## Following along while Robo works
+
+While a turn runs, the TUI says what Robo is doing in plain words, in two places, and keeps it to one line each:
+
+- **The status bar** — four dots flip over the whole time Robo works (`⠛ [o_o] running… · 25s`: the square holds, turns over on one diagonal, snaps back, turns over on the other), and the verb is the current step: `running…` while a command runs, `reading…`, `editing…`, `searching…`, `writing…` while the answer streams in, `thinking…` while Robo waits on the model. The dots stop when the turn ends, so a still status bar means Robo is done.
+- **The live area** — while Robo works, the steps of the current working phase are a live list, one row per call, so you see every command as it happens:
+
+  ```
+  ▸ Thinking  ⠋ …one test failed, so the fix goes in src/app.ts first.
+  ▾ Working  5 steps
+    ├─ ✓ Searched files for PORT (0.4s)
+    ├─ ✓ Read config.yaml (0.1s)
+    ├─ ✗ Ran npm test (14s) — exit 1
+    ├─ ✓ Edited src/app.ts (0.3s)
+    └─ ⠋ Running npm test (3s)
+  ```
+
+  A finished step keeps its ✓ or ✗ and how long it took (a failed one adds what went wrong); the running step has a spinner and a clock; between calls the last row says what Robo is doing (`thinking…`, `analyzing tool output…`, `Running…` while the next call is drafted). The list shows the last six steps — older ones fold into `… 9 earlier steps` — so a long task never fills the screen. Click the `Working` row (or `/details tools expanded`) for every call with its result. While the model reasons, the collapsed `Thinking` row carries the tail of what it is thinking right now.
+
+  Once the turn ends the transcript keeps one `Thinking` panel and one `Tool calls` panel per working phase: every model call between two things Robo says adds to the same two panels, so a long task reads as *Thinking · Tool calls (6) · what Robo said · Thinking · Tool calls (2) · the answer*, not as a new `Thinking` row for every call. Open `▸ Tool calls (6)` and every step reads the same way: `Ran npm test (1.2s)`, `Read src/app.ts`, `Searched the web for vite 8 release notes`, each with its result underneath. Tools Robo has no plain phrase for (plugins, MCP servers) keep their own name.
+
+Robo also writes one short line before each step it takes ("Checking the config files to find the current port.") — see `agent.step_narration` in `config.yaml`.
+
+**After the answer.** A turn can keep going once the answer is on screen: with `fact_check` on, Robo checks the answer's statements against sources before delivering it; after editing code, it runs a verification pass. That time used to look like a bare `thinking…`. Now one row under the answer says what is happening and moves with it — `🔎 Checking the answer (2/8): reading config.yaml`, `🔍 Checking the work before finishing…` — and the status bar reads `checking…` or `verifying…`. The receipt that closes the reply then records the verdict: `✓ 48s · 2 edits · checked 3 statements against 2 sources: confirmed · 10:41 PM`. Anything you type during that check comes first: the check is dropped the moment your message lands, the turn ends, and your message runs next — Robo never finishes a check before reading what you just sent.
+
+**The receipt.** Every reply closes with one dim line under it — `✓ 7.6s · 1 search · 10:39 PM`: how long the turn took, what Robo did to get there (`3 commands · 2 edits · 1 file read`, with plugin and MCP tools counted as tool calls), and the time it finished. It is written when the turn ends, so a reply with a receipt under it is finished; one without is still being written.
+
+Token counts are detail, not status: they show inside an opened `Thinking` or `Tool calls` panel and never on the collapsed rows. `display.friendly_tool_labels: false` in `config.yaml` brings back the raw labels (`Terminal("npm test")`) and the rotating decorative verbs in the status bar.
+
 ## Busy indicator styles
 
-The status-bar busy indicator is pluggable — the default rotates Robo' kawaii face palette every 2.5 seconds during agent work. Pick a different style via config or the `/indicator` slash command:
+The status-bar busy indicator is pluggable — the default shows the flipping dots and Robo's face next to the current step (`running…`, `thinking…`) and the elapsed time; `emoji` keeps the dots, `ascii` and `unicode` are spinners of their own. Pick a different style via config or the `/indicator` slash command:
 
 ```yaml
 display:
@@ -186,6 +216,14 @@ export ROBO_TUI_RESUME=<session-id>   # specific session
 ```
 
 Unset the variable or pass `--resume <id>` explicitly to override on a per-launch basis.
+
+Over SSH, an idle connection is usually cut by the network, not by Robo. Ask the SSH client to keep it alive instead — in `~/.ssh/config` on the machine you connect from:
+
+```
+Host *
+    ServerAliveInterval 60
+    ServerAliveCountMax 3
+```
 
 ## Status line
 
@@ -241,11 +279,14 @@ Runtime toggles:
 
 **Default visibility**
 
-The TUI ships with opinionated per-section defaults that stream the turn as
-a live transcript instead of a wall of chevrons:
+The TUI ships with opinionated per-section defaults that keep a turn to a few
+lines while still showing what Robo is doing:
 
-- `thinking` — **expanded**. Reasoning streams inline as the model emits it.
-- `tools` — **expanded**. Tool calls and their results render open.
+- `thinking` — **collapsed**. One `▸ Thinking` row; open it to read the reasoning.
+- `tools` — **collapsed**. While Robo works, a live `▾ Working  N steps` list
+  (the last six steps with ✓/✗ and timing, the running one with a clock, then
+  what Robo is doing between calls); once the turn is over, one
+  `▸ Tool calls (N)` row — open it for every call and its result.
 - `subagents` — falls through to the global `details_mode` (collapsed under
   chevron by default — stays quiet until a delegation actually happens).
 - `activity` — **hidden**. Ambient meta (gateway hints, terminal-parity
@@ -257,8 +298,8 @@ a live transcript instead of a wall of chevrons:
 Per-section overrides take precedence over both the section default and the
 global `details_mode`. To reshape the layout:
 
-- `display.sections.thinking: collapsed` — put thinking back under a chevron
-- `display.sections.tools: collapsed` — put tool calls back under a chevron
+- `display.sections.thinking: expanded` — stream the reasoning open
+- `display.sections.tools: expanded` — render every tool call and result open
 - `display.sections.activity: collapsed` — opt the activity panel back in
 - `/details <section> <mode>` at runtime
 
